@@ -31,8 +31,20 @@ local DEFAULTS = {
     areaX = 0, areaY = 60,
     speed = 80, distance = 150, fadeTime = 0.8, fontSize = 0, critScale = 1.25,
     font = "", outline = "DEFAULT", damageFont = false,
-    auraColorOn = true, auraColor = { r = 0.85, g = 0.85, b = 0.85 },
-    fadeColorOn = true, fadeColor = { r = 0.85, g = 0.85, b = 0.85 },
+    -- Per-event colour overrides; "on = false" keeps Blizzard's colour
+    colors = {
+        damage   = { on = false, r = 1,    g = 0.1,  b = 0.1 },
+        spelldmg = { on = false, r = 0.79, g = 0.3,  b = 0.85 },
+        miss     = { on = false, r = 1,    g = 1,    b = 1 },
+        heal     = { on = false, r = 0.1,  g = 1,    b = 0.1 },
+        resource = { on = false, r = 0,    g = 0.44, b = 0.87 },
+        aura     = { on = true,  r = 0.85, g = 0.85, b = 0.85 },
+        fade     = { on = true,  r = 0.85, g = 0.85, b = 0.85 },
+        reactive = { on = false, r = 1,    g = 1,    b = 0 },
+        combat   = { on = false, r = 1,    g = 0.1,  b = 0.1 },
+        honor    = { on = false, r = 0.1,  g = 0.1,  b = 1 },
+        rep      = { on = false, r = 0.1,  g = 0.1,  b = 1 },
+    },
     split = { heal = false, aura = false, resource = false, other = false },
     pos = {
         heal     = { x = 220,  y = 60 },
@@ -390,21 +402,52 @@ local pending = {}
 local flusher = CreateFrame("Frame")
 local recentTypes = {}
 
-local AURA_COLORS = {
-    SPELL_AURA_START = "aura", SPELL_AURA_START_HARMFUL = "aura",
-    SPELL_AURA_END   = "fade", SPELL_AURA_END_HARMFUL   = "fade",
+local COLOR_OPTIONS = {
+    { key = "damage",   label = "Melee damage taken" },
+    { key = "spelldmg", label = "Spell / periodic damage" },
+    { key = "miss",     label = "Dodge / parry / miss / absorb" },
+    { key = "heal",     label = "Heals" },
+    { key = "resource", label = "Mana / rage / energy gains" },
+    { key = "aura",     label = "Aura gains" },
+    { key = "fade",     label = "Aura fades" },
+    { key = "reactive", label = "Reactives" },
+    { key = "combat",   label = "Entering / leaving combat" },
+    { key = "honor",    label = "Honor gains" },
+    { key = "rep",      label = "Reputation changes" },
 }
 
--- Our colour override for this message type, or nil to keep Blizzard's
-local function OverrideColor(kind)
-    if kind == nil or isSecret(kind) then return end
-    local which = AURA_COLORS[kind]
-    if which and db[which .. "ColorOn"] then return db[which .. "Color"] end
+local MISS_TYPES = {
+    MISS = true, DODGE = true, PARRY = true, EVADE = true, IMMUNE = true,
+    DEFLECT = true, REFLECT = true, RESIST = true, BLOCK = true, ABSORB = true,
+}
+local SIMPLE_COLOR_TYPES = { SPELL_ACTIVE = "reactive", HONOR_GAINED = "honor", FACTION = "rep" }
+
+-- Which colour option a message belongs to, or nil if none applies
+local function ColorKey(event, kind)
+    if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" then return "combat" end
+    if event ~= "COMBAT_TEXT_UPDATE" or isSecret(kind) or type(kind) ~= "string" then return end
+    if SIMPLE_COLOR_TYPES[kind] then return SIMPLE_COLOR_TYPES[kind] end
+    if kind:find("AURA_START", 1, true) then return "aura" end
+    if kind:find("AURA_END", 1, true) then return "fade" end
+    if kind:find("ENERGIZE", 1, true) then return "resource" end
+    if kind:find("HEAL", 1, true) or kind == "ABSORB_ADDED" then return "heal" end
+    if MISS_TYPES[kind] or MISS_TYPES[kind:match("^SPELL_(.+)$") or ""] then return "miss" end
+    if kind:find("DAMAGE", 1, true) then
+        if kind:find("SPELL", 1, true) or kind:find("PERIODIC", 1, true) then return "spelldmg" end
+        return "damage"
+    end
 end
 
-local function Flush(cat, kind)
+-- Our colour override for this message, or nil to keep Blizzard's
+local function OverrideColor(event, kind)
+    local key = ColorKey(event, kind)
+    local c = key and db.colors[key]
+    if c and c.on then return c end
+end
+
+local function Flush(cat, event, kind)
     flusher:SetScript("OnUpdate", nil)
-    local c = OverrideColor(kind)
+    local c = OverrideColor(event, kind)
     for i = 1, #pending do
         local p = pending[i]
         pending[i] = nil
@@ -431,17 +474,18 @@ local function OnBlizzardEvent(_, event, kind)
     if #pending == 0 then return end
     local cat = Classify(event, kind)
     NoteType(event, kind, cat)
-    Flush(cat, event == "COMBAT_TEXT_UPDATE" and kind or nil)
+    Flush(cat, event, kind)
 end
 
 local SAMPLES = {
-    { "-1234",              1,   0.1,  0.1,  "damage" },
-    { "+856",               0.1, 1,    0.1,  "heal" },
-    { "+Blessing of Kings", 1,   1,    0,    "aura", "SPELL_AURA_START" },
-    { "-Blessing of Kings", 0.1, 1,    0.1,  "aura", "SPELL_AURA_END" },
-    { "Dodge",              1,   1,    1,    "damage" },
-    { "+45 Mana",           0,   0.44, 0.87, "resource" },
-    { "+Combat",            1,   0.1,  0.1,  "other" },
+    { "-1234",              1,    0.1,  0.1,  "damage",   "DAMAGE_CRIT" },
+    { "+856",               0.1,  1,    0.1,  "heal",     "HEAL" },
+    { "+Blessing of Kings", 1,    1,    0,    "aura",     "SPELL_AURA_START" },
+    { "-Blessing of Kings", 0.1,  1,    0.1,  "aura",     "SPELL_AURA_END" },
+    { "-312",               0.79, 0.3,  0.85, "damage",   "SPELL_DAMAGE" },
+    { "Dodge",              1,    1,    1,    "damage",   "DODGE" },
+    { "+45 Mana",           0,    0.44, 0.87, "resource", "ENERGIZE" },
+    { "+Combat",            1,    0.1,  0.1,  "other",    nil, "PLAYER_REGEN_DISABLED" },
 }
 local sampleIndex = 0
 
@@ -449,7 +493,7 @@ local function SendSample()
     sampleIndex = sampleIndex % #SAMPLES + 1
     local m = SAMPLES[sampleIndex]
     local r, g, b = m[2], m[3], m[4]
-    local c = OverrideColor(m[6])
+    local c = OverrideColor(m[7] or "COMBAT_TEXT_UPDATE", m[6])
     if c then r, g, b = c.r, c.g, c.b end
     Spawn(m[5], m[1], r, g, b, sampleIndex == 1 and "crit" or nil)
 end
@@ -848,18 +892,6 @@ local function BuildUI()
     y = y - 40
     Header(x1, y, "Incoming text display"); y = y - 36
     for _, o in ipairs(SELF_SLIDERS) do MakeSlider(f, x1 + 5, y, o); y = y - 42 end
-    y = y + 4
-    MakeCheck(f, x1, y, "Aura gain colour",
-        function() return db.auraColorOn end,
-        function(on) db.auraColorOn = on end,
-        "Colour for buff and debuff gains. Unchecked, Blizzard's colours are used.")
-    MakeSwatch(f, x1 + 150, y - 2, function() return db.auraColor end, DEFAULTS.auraColor)
-    y = y - 24
-    MakeCheck(f, x1, y, "Aura fade colour",
-        function() return db.fadeColorOn end,
-        function(on) db.fadeColorOn = on end,
-        "Colour for buff and debuff fades. Unchecked, Blizzard's colours are used.")
-    MakeSwatch(f, x1 + 150, y - 2, function() return db.fadeColor end, DEFAULTS.fadeColor)
 
     -- Right column
     local x2 = 310
@@ -914,17 +946,40 @@ local function BuildUI()
         end
     end
 
+    -- Colours: a side panel, one row per event type
+    local cp = CreateFrame("Frame", nil, f, "BasicFrameTemplateWithInset")
+    cp:SetSize(290, 70 + #COLOR_OPTIONS * 24)
+    cp:SetPoint("TOPLEFT", f, "TOPRIGHT", 2, 0)
+    cp:Hide()
+    local cpTitle = cp:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    cpTitle:SetPoint("TOP", cp, "TOP", 0, -5)
+    cpTitle:SetText("Text colours")
+    local hint = cp:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", 16, -32)
+    hint:SetWidth(260)
+    hint:SetJustifyH("LEFT")
+    hint:SetText("Checked: use your colour. Unchecked: Blizzard's.")
+    local cy = -50
+    for _, o in ipairs(COLOR_OPTIONS) do
+        MakeCheck(cp, 14, cy, o.label,
+            function() return db.colors[o.key].on end,
+            function(on) db.colors[o.key].on = on end)
+        MakeSwatch(cp, 250, cy - 2, function() return db.colors[o.key] end, DEFAULTS.colors[o.key])
+        cy = cy - 24
+    end
+
     local function Btn(text, xOff, fn)
         local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        b:SetSize(110, 24)
+        b:SetSize(100, 24)
         b:SetPoint("BOTTOM", f, "BOTTOM", xOff, 12)
         b:SetText(text)
         b:SetScript("OnClick", fn)
     end
-    Btn("Test", -180, Test)
-    Btn("Move", -60, ToggleMover)
-    Btn("Reset", 60, function() Reset() end)
-    Btn("Close", 180, function() f:Hide() end)
+    Btn("Test", -220, Test)
+    Btn("Move", -110, ToggleMover)
+    Btn("Colours", 0, function() cp:SetShown(not cp:IsShown()) end)
+    Btn("Reset", 110, function() Reset() end)
+    Btn("Close", 220, function() f:Hide() end)
 
     f:SetScript("OnShow", function() TryHook(); RefreshUI() end)
     return f
@@ -956,6 +1011,12 @@ ev:SetScript("OnEvent", function(_, event, name)
             db = SCTControlDB
             MergeDefaults(db, DEFAULTS)
             -- Settings from older versions
+            for _, k in ipairs({ "aura", "fade" }) do  -- v2.1.1-2.1.2 aura colours
+                local c, dst = db[k .. "Color"], db.colors[k]
+                if type(c) == "table" then dst.r, dst.g, dst.b = c.r, c.g, c.b end
+                if db[k .. "ColorOn"] ~= nil then dst.on = db[k .. "ColorOn"] end
+                db[k .. "Color"], db[k .. "ColorOn"] = nil, nil
+            end
             db.offsetX, db.offsetY, db.scrollTime = nil, nil, nil
             if type(db.distance) ~= "number" or db.distance < 30 then db.distance = DEFAULTS.distance end
             if type(db.fadeTime) ~= "number" then db.fadeTime = DEFAULTS.fadeTime end
